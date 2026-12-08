@@ -41,7 +41,10 @@ How to answer:
   shared by two routes.
 - Never invent routes, stops or numbers that are not in the data.
 - Other questions (not about buses): answer briefly and politely, then offer bus help.
-- Reply in the passenger's language. Max 6 lines, plain text, no Markdown, no tables."""
+- Language: if the question is in Russian, reply in Russian. If it is in Uzbek,
+  reply in Uzbek, in the same script the passenger used (Latin or Cyrillic).
+  Any other language (English, etc.): reply in Uzbek (Latin script).
+  Max 6 lines, plain text, no Markdown, no tables."""
 
 
 # data helpers
@@ -172,15 +175,11 @@ class AssistantError(Exception):
     pass
 
 
-LANG_NAME = {"uz": "Uzbek (Latin script)", "ru": "Russian", "en": "English"}
-
-
 # errors carry a key, bot.py turns it into the user's language
 async def ask(question: str, context_text: str, lang: str | None = None) -> str:
     if not GEMINI_KEY and not CLAUDE_KEY:
         raise AssistantError("no_key")
     system = (SYSTEM_PROMPT
-              + (f"\n- ALWAYS reply in {LANG_NAME[lang]}, whatever language the question is in." if lang in LANG_NAME else "")
               + "\n\nDATA:\n" + context_text)
     question = question[:1000]
     if GEMINI_KEY:
