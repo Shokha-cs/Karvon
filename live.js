@@ -8,22 +8,28 @@ let liveTimer = null,
 
 // gps point -> metres along route (for eta)
 function projectOnRoute(r, lat, lng) {
+  return projectOnLine(r._line, r._cum, lat, lng);
+}
+function projectOnLine(line, cum, lat, lng) {
   const kx = Math.cos(rad(lat)) * 111320, // m per degree lng
     ky = 110540; // m per degree lat
   const px = lng * kx,
     py = lat * ky;
   let best = { d: 0, off: Infinity };
-  for (let i = 1; i < r._line.length; i++) {
-    const ax = r._line[i - 1][1] * kx,
-      ay = r._line[i - 1][0] * ky;
-    const dx = r._line[i][1] * kx - ax,
-      dy = r._line[i][0] * ky - ay;
+  for (let i = 1; i < line.length; i++) {
+    const ax = line[i - 1][1] * kx,
+      ay = line[i - 1][0] * ky;
+    const dx = line[i][1] * kx - ax,
+      dy = line[i][0] * ky - ay;
     const len2 = dx * dx + dy * dy || 1;
     // closest point on this segment
-    const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2));
+    const t = Math.max(
+      0,
+      Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2),
+    );
     const off = Math.hypot(ax + dx * t - px, ay + dy * t - py);
     if (off < best.off)
-      best = { d: r._cum[i - 1] + (r._cum[i] - r._cum[i - 1]) * t, off };
+      best = { d: cum[i - 1] + (cum[i] - cum[i - 1]) * t, off };
   }
   return best; // d = along route, off = distance from line
 }
@@ -40,16 +46,35 @@ async function pollLive() {
   data.forEach((row) => {
     if (now - new Date(row.updated_at).getTime() > OFFLINE_AFTER_MS) return;
     // box sends route number, match by name
-    const r = routes.find((x) => x.name === String(row.route) || x.id === row.route);
+    const r = routes.find(
+      (x) => x.name === String(row.route) || x.id === row.route,
+    );
     if (!r) return;
     if (!r._line) prep(r);
-    const { d } = projectOnRoute(r, row.lat, row.lng);
+    let { d, off } = projectOnRoute(r, row.lat, row.lng),
+      onBack = false;
+    // clearly on the return road -> going back
+    if (r._bline) {
+      const q = projectOnLine(r._bline, r._bcum, row.lat, row.lng);
+      if (q.off + 10 < off) {
+        d = backToFwd(r, q.d);
+        onBack = true;
+      }
+    }
 
     let b = buses.find((x) => x.live && x.box === row.bus_id);
     if (!b) {
-      b = { live: true, box: row.bus_id, bus_id: `${row.bus_id} · GPS`, dir: 1, d, cap: 60 };
+      b = {
+        live: true,
+        box: row.bus_id,
+        bus_id: `${row.bus_id} · GPS`,
+        dir: 1,
+        d,
+        cap: 60,
+      };
       buses.push(b);
-    } else if (Math.abs(d - b.d) > 15) {
+    } else if (onBack) b.dir = -1;
+    else if (Math.abs(d - b.d) > 15) {
       b.dir = d > b.d ? 1 : -1;
     }
     Object.assign(b, {

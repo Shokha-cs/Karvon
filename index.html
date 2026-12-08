@@ -840,14 +840,29 @@
         box-shadow: 0 2px 8px #0006;
         position: relative;
       }
+      .busicon {
+        padding-bottom: 3px;
+        box-sizing: border-box;
+      }
+      .busicon.sel {
+        box-shadow:
+          0 0 0 4px color-mix(in srgb, var(--accent) 45%, transparent),
+          0 2px 8px #0006;
+      }
+      /* how full the bus is */
       .busicon i {
         position: absolute;
-        right: -5px;
-        top: -5px;
-        width: 11px;
-        height: 11px;
-        border-radius: 50%;
-        border: 2px solid #fff;
+        left: 3px;
+        right: 3px;
+        bottom: 2px;
+        height: 3px;
+        border-radius: 2px;
+        background: #0003;
+        overflow: hidden;
+      }
+      .busicon u {
+        display: block;
+        height: 100%;
       }
       .me {
         width: 18px;
@@ -1090,6 +1105,14 @@
 
         <!-- live -->
         <section class="pane" id="tab-live">
+          <input
+            type="text"
+            id="whereIn"
+            list="hubList"
+            placeholder="🔎 Where are you going?"
+            autocomplete="off"
+          />
+          <datalist id="hubList"></datalist>
           <div class="chips" id="routeChips"></div>
           <div class="next" id="nextCard"></div>
           <div class="card" id="crowdCard" hidden></div>
@@ -1194,6 +1217,7 @@
             <button class="btn" id="exportBtn">Export JSON</button>
             <button class="btn" id="importBtn">Import JSON</button>
             <button class="btn" id="snapAllBtn">Snap all to roads</button>
+            <button class="btn" id="backBtn">Make return roads</button>
             <input type="file" id="importFile" accept=".json" hidden />
           </div>
         </section>
@@ -1335,6 +1359,7 @@
         interval: r.interval || null,
         stops: r.stops,
         path: r.path || null,
+        back: r.back || null, // way back (last stop -> first)
       });
       const SEED = [
         {
@@ -1477,16 +1502,71 @@
           });
           return cum[best];
         });
+        // way back: own road if made, else same road reversed
+        r._bline = null;
+        if (r.back && r.back.length > 1) {
+          const b = r.back,
+            bc = [0];
+          for (let i = 1; i < b.length; i++)
+            bc.push(bc[i - 1] + dist(b[i - 1], b[i]));
+          r._bline = b.map(ll);
+          r._bcum = bc;
+          r._blen = bc[bc.length - 1];
+          // where each stop is on the way back (searching from the last stop)
+          r._bstopAt = new Array(r._stops.length);
+          let from = 0;
+          for (let k = r._stops.length - 1; k >= 0; k--) {
+            let best = from,
+              bd = Infinity;
+            for (let i = from; i < b.length; i++) {
+              const dd = dist(r._stops[k], b[i]);
+              if (dd < bd) {
+                bd = dd;
+                best = i;
+              }
+            }
+            from = best;
+            r._bstopAt[k] = bc[best];
+          }
+        }
         // speed so buses come every `interval` min
         const n = r.buses || 3;
         r._speed = r.interval
           ? Math.min(14, Math.max(2, (2 * r._len) / (n * r.interval * 60)))
           : 6;
       }
-      function pointAt(r, d) {
-        const p = r._line,
-          c = r._cum;
-        d = Math.max(0, Math.min(r._len, d));
+      const pointAt = (r, d) => pointOn(r._line, r._cum, r._len, d);
+      // forward distance -> distance on the way back (stop to stop)
+      function fwdToBack(r, d) {
+        const F = r._stopAt,
+          B = r._bstopAt,
+          n = F.length - 1;
+        if (d <= F[0]) return Math.min(r._blen, B[0] + (F[0] - d));
+        if (d >= F[n]) return Math.max(0, B[n] - (d - F[n]));
+        let k = 0;
+        while (k < n - 1 && F[k + 1] < d) k++;
+        const t = (d - F[k]) / (F[k + 1] - F[k] || 1);
+        return B[k] + (B[k + 1] - B[k]) * t;
+      }
+      // and the other way (for GPS boxes on the way back)
+      function backToFwd(r, bd) {
+        const F = r._stopAt,
+          B = r._bstopAt,
+          n = F.length - 1;
+        if (bd >= B[0]) return Math.max(0, F[0] - (bd - B[0]));
+        if (bd <= B[n]) return Math.min(r._len, F[n] + (B[n] - bd));
+        let k = 0;
+        while (k < n - 1 && B[k + 1] > bd) k++;
+        const t = (B[k] - bd) / (B[k] - B[k + 1] || 1);
+        return F[k] + (F[k + 1] - F[k]) * t;
+      }
+      // bus position: going back uses the return road
+      const busPoint = (r, b) =>
+        b.dir < 0 && r._bline
+          ? pointOn(r._bline, r._bcum, r._blen, fwdToBack(r, b.d))
+          : pointAt(r, b.d);
+      function pointOn(p, c, len, d) {
+        d = Math.max(0, Math.min(len, d));
         let i = 1;
         while (i < c.length - 1 && c[i] < d) i++;
         const t = (d - c[i - 1]) / (c[i] - c[i - 1] || 1);
@@ -1552,7 +1632,7 @@
 
       // fake buses (until gps box works)
       // same format as gps box: {bus_id, route, lat, lng, passengers, time}
-      const SIM_SPEEDUP = 10; // faster on screen, eta uses real speed
+      const SIM_SPEEDUP = 3; // faster on screen, eta uses real speed
       let buses = [];
       function makeBuses() {
         buses = [];
@@ -1572,12 +1652,14 @@
             });
           }
         });
+        buildHubs();
       }
       function tick(dt) {
         buses.forEach((b) => {
           if (b.live) return; // real GPS bus: live.js moves it
           const r = routes.find((x) => x.id === b.route);
           if (!r) return;
+          const prev = b.d;
           b.d += b.dir * r._speed * dt;
           // end of route: turn around, everyone gets off
           if (b.d >= r._len) {
@@ -1590,17 +1672,21 @@
             b.dir = 1;
             b.passengers = 0;
           }
-          if (Math.random() < dt / 6)
-            b.passengers = Math.max(
-              0,
-              Math.min(
-                b.cap,
-                b.passengers + Math.round((Math.random() - 0.45) * 8),
-              ),
-            );
-          const [lat, lng] = pointAt(r, b.d);
+          // people get on/off only at stops
+          const lo = Math.min(prev, b.d),
+            hi = Math.max(prev, b.d);
+          r._stopAt.forEach((st) => {
+            if ((st > lo && st <= hi) || (st === 0 && b.d === 0 && prev > 0))
+              atStop(b);
+          });
+          const [lat, lng] = busPoint(r, b);
           Object.assign(b, { lat, lng, time: new Date().toISOString() });
         });
+      }
+      function atStop(b) {
+        const off = Math.round(b.passengers * Math.random() * 0.35),
+          on = Math.floor(Math.random() * 9);
+        b.passengers = Math.max(0, Math.min(b.cap, b.passengers - off + on));
       }
       // time until bus reaches stop + direction
       function arrival(b, r, s) {
@@ -1630,45 +1716,157 @@
         );
 
       // drawing
-      let selRoute = routes[0] && routes[0].id,
+      // selRoute = focused route (null = nothing selected)
+      let selRoute = null,
         selStop = null,
+        selBus = null,
+        selHub = null,
+        plan = null,
+        mePos = null,
+        meDemo = false,
         tab = "live";
       const busMarkers = {};
       const routeById = (id) => routes.find((x) => x.id === id);
       const casing = () =>
         getComputedStyle(document.documentElement).getPropertyValue("--casing");
+      const FAINT = 0.25; // route lines when nothing selected (0 = hide)
+      const DIM = 0.1; // other routes when one is selected
 
+      // shared stops: close stops of different routes = one stop
+      let hubs = [];
+      // stop name -> compare form ("ул." = "улица", no quotes/commas)
+      const norm = (s) =>
+        String(s || "")
+          .toLowerCase()
+          .replace(/ё/g, "е")
+          .replace(/["«»'.,()-]/g, " ")
+          .replace(/(^|\s)ул(\s|$)/g, "$1улица$2")
+          .replace(/(^|\s)пр(\s|$)/g, "$1проспект$2")
+          .replace(/(^|\s)мах(\s|$)/g, "$1махалля$2")
+          .replace(/\s+/g, " ")
+          .trim();
+      // typo distance (max 1 letter)
+      function oneOff(a, b) {
+        if (Math.abs(a.length - b.length) > 1) return false;
+        let i = 0,
+          j = 0,
+          diff = 0;
+        while (i < a.length && j < b.length) {
+          if (a[i] === b[j]) {
+            i++;
+            j++;
+            continue;
+          }
+          if (++diff > 1) return false;
+          if (a.length > b.length) i++;
+          else if (b.length > a.length) j++;
+          else {
+            i++;
+            j++;
+          }
+        }
+        return diff + (a.length - i) + (b.length - j) <= 1;
+      }
+      // same stop = same (or almost same) name; unnamed stops never merge
+      // + max 400 m apart (two different "Горячий хлеб" in the city)
+      function sameStop(h, s) {
+        const a = norm(h.name),
+          b = norm(s[3]);
+        if (!a || !b || dist(h.pos, s) > 400) return false;
+        if (a === b) return true;
+        const digits = (x) => x.replace(/\D/g, "");
+        return a.length >= 8 && digits(a) === digits(b) && oneOff(a, b);
+      }
+      function buildHubs() {
+        hubs = [];
+        selHub = null;
+        plan = null;
+        routes.forEach((r) => {
+          if (!r._stops) prep(r);
+          r._hub = r._stops.map((s, i) => {
+            let h = hubs.find((x) => sameStop(x, s));
+            if (!h) {
+              h = {
+                id: hubs.length,
+                pos: [s[0], s[1]],
+                name: s[3] || "",
+                items: [],
+              };
+              hubs.push(h);
+            } else if (!h.name && s[3]) h.name = s[3];
+            h.items.push({ r, i });
+            const n = h.items.length; // centre = average
+            h.pos = [
+              h.pos[0] + (s[0] - h.pos[0]) / n,
+              h.pos[1] + (s[1] - h.pos[1]) / n,
+            ];
+            return h.id;
+          });
+        });
+        const names = [
+          ...new Set(hubs.map((h) => h.name).filter(Boolean)),
+        ].sort();
+        $("hubList").innerHTML = names
+          .map((n) => `<option value="${esc(n)}">`)
+          .join("");
+      }
+      const hubName = (h) => h.name || "Stop";
+      // where to draw a stop: on the route line (not between routes)
+      function onLine(h, r) {
+        const it = (r && h.items.find((x) => x.r === r)) || h.items[0];
+        return pointAt(it.r, it.r._stopAt[it.i]);
+      }
+      function nearestHub(pos) {
+        let best = null;
+        hubs.forEach((h) => {
+          const d = dist(pos, h.pos);
+          if (!best || d < best.d) best = { h, d };
+        });
+        return best;
+      }
+
+      function lineStyle(r, editing, pickable) {
+        if (editing) return { op: pickable ? 1 : 0.35, w: 3.5, cas: true };
+        if (tab !== "live") return { op: 1, w: 3.5, cas: true };
+        if (selRoute)
+          return r.id === selRoute
+            ? { op: 1, w: 6, cas: true }
+            : { op: DIM, w: 3 };
+        if (selHub != null && hubs[selHub].items.some((x) => x.r.id === r.id))
+          return { op: 0.85, w: 4, cas: true };
+        return { op: FAINT, w: 3 };
+      }
       function drawRoutes() {
         routeLayer.clearLayers();
         const editing = tab === "edit",
           pickable = editing && ed.stops.length === 0;
         const GAP = 6,
           n = routes.length;
-        const lines = routes
-          .map((r, i) => {
-            prep(r);
-            return { r, ll: offsetLine(r._line, (i - (n - 1) / 2) * GAP) };
-          })
-          .filter((x) => !(editing && x.r.id === ed.id));
-        const order = [...lines].sort(
-          (a, b) => (a.r.id === selRoute) - (b.r.id === selRoute),
-        ); // selected on top
-        // outline first
-        order.forEach(({ r, ll }) => {
-          const on = !editing && r.id === selRoute;
+        const lines = [];
+        routes.forEach((r, i) => {
+          prep(r);
+          const st = lineStyle(r, editing, pickable),
+            off = (i - (n - 1) / 2) * GAP;
+          if ((editing && r.id === ed.id) || st.op <= 0) return;
+          lines.push({ r, st, ll: offsetLine(r._line, off) });
+          if (r._bline && !editing)
+            lines.push({ r, st, ll: offsetLine(r._bline, off) });
+        });
+        const order = [...lines].sort((a, b) => a.st.op - b.st.op); // brightest on top
+        order.forEach(({ ll, st }) => {
+          if (!st.cas) return;
           L.polyline(ll, {
             color: casing(),
-            weight: on ? 9 : 5.5,
-            opacity: editing && !pickable ? 0.3 : 1,
+            weight: st.w + 2.5,
+            opacity: editing && !pickable ? 0.3 : st.op,
             interactive: false,
           }).addTo(routeLayer);
         });
-        order.forEach(({ r, ll }) => {
-          const on = !editing && r.id === selRoute;
+        order.forEach(({ r, ll, st }) => {
           const line = L.polyline(ll, {
             color: r.color,
-            weight: on ? 6 : 3.5,
-            opacity: editing && !pickable ? 0.35 : 1,
+            weight: st.w,
+            opacity: st.op,
             interactive: !editing || pickable,
             bubblingMouseEvents: false,
           }).addTo(routeLayer);
@@ -1678,47 +1876,68 @@
               .bindTooltip(`Edit route ${esc(r.name)}`, { sticky: true })
               .on("click", () => editRoute(r));
         });
-        if (editing) return;
-        // stops of selected route
-        const r = routeById(selRoute);
-        if (!r) return;
+        if (!editing) drawStops();
+      }
+      function drawStops() {
         const zoomedOut = map.getZoom() < 14,
-          last = r._stops.length - 1;
-        r._stops.forEach((s, i) => {
-          const sel = i === selStop,
-            end = i === 0 || i === last;
-          if (zoomedOut && !sel && !end) return; // zoomed out = only first/last
-          L.circleMarker(ll(s), {
-            radius: sel ? 9 : end ? 6 : 5,
-            weight: sel || end ? 3 : 2,
+          r = routeById(selRoute);
+        const best = plan && planNow();
+        if (best) {
+          // walking line: me -> stop
+          L.polyline([plan.pos, hubs[best.from].pos], {
+            color: "#141b26",
+            weight: 3,
+            dashArray: "4 8",
+            interactive: false,
+          }).addTo(routeLayer);
+        }
+        hubs.forEach((h) => {
+          let i = -1;
+          if (r) {
+            i = r._hub.indexOf(h.id);
+            if (i < 0) return; // focused route: only its stops
+          }
+          const sel = r ? i === selStop : h.id === selHub,
+            end = r && (i === 0 || i === r._stops.length - 1),
+            mark = best && (h.id === best.from || h.id === best.to);
+          if (zoomedOut && !sel && !end && !mark) return;
+          L.circleMarker(onLine(h, r), {
+            radius: sel || mark ? 9 : end ? 6 : r ? 5 : 4.5,
+            weight: sel || end || mark ? 3 : 2,
             color: "#fff",
-            fillColor: sel ? "#141b26" : r.color,
+            fillColor: sel || mark ? "#141b26" : r ? r.color : "#6b7280",
             fillOpacity: 1,
             bubblingMouseEvents: false,
           })
-            .bindTooltip(esc(stopName(r, i)))
-            .on("click", () => pickStop(r.id, i))
+            .bindTooltip(esc(hubName(h)))
+            .on("click", () =>
+              r && !plan ? pickStop(r.id, i) : selectHub(h.id),
+            )
             .addTo(routeLayer);
         });
       }
       function drawBuses() {
-        const live = new Set();
+        const shown = new Set(),
+          focus = tab === "live" && selRoute;
         visible().forEach((b) => {
           const r = routeById(b.route);
           if (!r) return;
-          live.add(b.bus_id);
-          const main = r.id === selRoute,
-            size = main ? [34, 22] : [12, 12];
-          // other routes = small dots
+          shown.add(b.bus_id);
+          const main = !focus || r.id === selRoute,
+            me = b.bus_id === selBus,
+            f = loadOf(b),
+            size = me ? [40, 28] : main ? [34, 24] : [12, 12];
+          // pill = route number + bar showing how full
           const html = main
-            ? `<div class="busicon" style="background:${r.color};color:${inkOn(r.color)};width:34px;height:22px${b.live ? ";outline:3px solid var(--ok);outline-offset:2px" : ""}">${esc(r.name)}<i style="background:${loadColor(loadOf(b))}"></i></div>`
-            : `<div style="width:12px;height:12px;border-radius:50%;background:${r.color};border:2px solid #fff;box-shadow:0 0 0 1px ${casing()}"></div>`;
+            ? `<div class="busicon${me ? " sel" : ""}" style="background:${r.color};color:${inkOn(r.color)};width:${size[0]}px;height:${size[1]}px${b.live ? ";outline:3px solid var(--ok);outline-offset:2px" : ""}">${esc(r.name)}<i><u style="width:${Math.round(f * 10) * 10}%;background:${loadColor(f)}"></u></i></div>`
+            : `<div style="width:12px;height:12px;border-radius:50%;background:${r.color};border:2px solid #fff;opacity:.4"></div>`;
+          const z = me ? 2000 : main ? 1000 : 0;
           if (!busMarkers[b.bus_id]) {
             busMarkers[b.bus_id] = L.marker([b.lat, b.lng], {
               icon: L.divIcon({ html, className: "", iconSize: size }),
-              zIndexOffset: main ? 1000 : 0,
+              zIndexOffset: z,
             })
-              .on("click", () => selectRoute(r.id))
+              .on("click", () => selectBus(b.bus_id))
               .addTo(busLayer);
             busMarkers[b.bus_id]._html = html;
           }
@@ -1726,22 +1945,37 @@
           m.setLatLng([b.lat, b.lng]);
           if (m._html !== html) {
             m.setIcon(L.divIcon({ html, className: "", iconSize: size }));
-            m.setZIndexOffset(main ? 1000 : 0);
+            m.setZIndexOffset(z);
             m._html = html;
           }
         });
         Object.keys(busMarkers).forEach((id) => {
-          if (!live.has(id)) {
+          if (!shown.has(id)) {
             busLayer.removeLayer(busMarkers[id]);
             delete busMarkers[id];
           }
         });
       }
       map.on("zoomend", () => drawRoutes()); // offsets are in pixels
+      // tap empty map = clear selection
+      map.on("click", () => {
+        if (tab !== "live" || (!selRoute && selHub == null && !plan)) return;
+        clearSel();
+        refresh();
+      });
 
       // live panel
       function renderChips() {
         $("routeChips").innerHTML = "";
+        const all = document.createElement("button");
+        all.className = "chip" + (!selRoute ? " on" : "");
+        all.style.setProperty("--c", "var(--accent)");
+        all.textContent = "All";
+        all.onclick = () => {
+          clearSel();
+          refresh();
+        };
+        $("routeChips").append(all);
         routes.forEach((r) => {
           const b = document.createElement("button");
           b.className = "chip" + (r.id === selRoute ? " on" : "");
@@ -1761,29 +1995,76 @@
         parts.push(`${r.buses || 3} buses`);
         return parts.join(" · ");
       }
-      function renderNext() {
-        const r = routeById(selRoute),
-          el = $("nextCard");
-        // only redraw when something changed (keeps buttons clickable)
-        const set = (html) => {
-          if (el._html !== html) el.innerHTML = el._html = html;
-        };
-        if (!r) return set(`<div class="empty">No routes yet.</div>`);
-        const head = `<div class="small muted"><span class="dot" style="--c:${r.color};margin-right:6px"></span><b>Route ${esc(r.name)}</b>${r.title ? " · " + esc(r.title) : ""}<br>${routeInfo(r)}</div>`;
-        if (selStop == null)
-          return set(
-            head +
-              `<div class="empty">Tap a stop on the route, or press <b>📍 Near me</b>, to see when the next bus comes.</div>`,
-          );
-        const s = r._stopAt[selStop];
-        const all = visible()
+      const routeHead = (r) =>
+        `<div class="small muted"><span class="dot" style="--c:${r.color};margin-right:6px"></span><b>Route ${esc(r.name)}</b>${r.title ? " · " + esc(r.title) : ""}<br>${routeInfo(r)}</div>`;
+      const loadRow = (b) => {
+        const f = loadOf(b);
+        return `<div class="load"><i style="width:${Math.round(f * 100)}%;background:${loadColor(f)}"></i></div>
+      <div class="small"><span class="${loadClass(f)}"><b>${loadText(f)}</b></span> <span class="muted">· ${b.passengers}/${b.cap} passengers</span></div>`;
+      };
+      // soonest bus on route r reaching stop i in direction d, after `after` sec
+      // at the first/last stop a bus arrives one way and leaves the other way
+      const sameDir = (r, i, d, dir) =>
+        dir === d ||
+        (i === 0 && d === 1) ||
+        (i === r._stops.length - 1 && d === -1);
+      function nextBus(r, i, d, after = 0) {
+        const s = r._stopAt[i];
+        return visible()
           .filter((b) => b.route === r.id)
-          .map((b) => ({ b, ...arrival(b, r, s) }));
-        if (!all.length)
-          return set(
-            head +
-              `<div class="empty">No buses on route ${esc(r.name)} right now.</div>`,
-          );
+          .map((b) => ({ b, ...arrival(b, r, s) }))
+          .filter((x) => sameDir(r, i, d, x.dir) && x.t >= after)
+          .sort((a, c) => a.t - c.t)[0];
+      }
+
+      function busCard(b, r) {
+        const last = r._stops.length - 1,
+          to = stopName(r, b.dir > 0 ? last : 0);
+        const next = r._stopAt
+          .map((s, i) => ({ s, i }))
+          .filter((x) => (b.dir > 0 ? x.s > b.d : x.s < b.d))
+          .sort((a, c) => b.dir * (a.s - c.s))
+          .slice(0, 5);
+        const rows = next
+          .map(
+            (x) =>
+              `<button class="item" data-go="stop:${r.id}:${x.i}"><span class="grow">${esc(stopName(r, x.i))}</span><b>${fmtMin(Math.abs(x.s - b.d) / r._speed)} min</b></button>`,
+          )
+          .join("");
+        return (
+          routeHead(r) +
+          `<div class="stop">🚌 Bus ${esc(b.bus_id)}${b.live ? ' <span class="tag">GPS</span>' : ""}</div>
+      <div class="small muted">Towards <b style="color:var(--ink)">${esc(to)}</b> · ~${Math.round(r._speed * 3.6)} km/h average</div>` +
+          loadRow(b) +
+          `<div class="small muted">Next stops</div><div class="list">${rows || `<div class="empty">Last stop, turning around.</div>`}</div>`
+        );
+      }
+      function hubCard(h) {
+        const seen = new Set();
+        const rows = h.items
+          .filter(({ r }) => !seen.has(r.id) && seen.add(r.id))
+          .map(({ r, i }) => {
+            const last = r._stops.length - 1,
+              t = (d) => {
+                const x = nextBus(r, i, d);
+                return x ? `${fmtMin(x.t)} min` : "—";
+              },
+              dirs = [];
+            if (i !== last)
+              dirs.push(`→ ${esc(stopName(r, last))} · <b>${t(1)}</b>`);
+            if (i !== 0)
+              dirs.push(`→ ${esc(stopName(r, 0))} · <b>${t(-1)}</b>`);
+            return `<button class="item" data-go="stop:${r.id}:${i}"><span class="dot" style="--c:${r.color}"></span><span class="grow"><b>Route ${esc(r.name)}</b><br><span class="small muted">${dirs.join("<br>")}</span></span>›</button>`;
+          });
+        return `<div class="stop">🚏 ${esc(hubName(h))}</div>
+      <div class="small muted">${seen.size} route${seen.size === 1 ? "" : "s"} stop here · tap one for details</div>
+      <div class="list">${rows.join("")}</div>`;
+      }
+      function stopCard(r) {
+        const back =
+          selHub != null
+            ? `<button class="linkbtn" data-go="hub" style="align-self:flex-start">‹ All routes at this stop</button>`
+            : "";
         const last = r._stops.length - 1;
         // one block per direction
         const dirs = [
@@ -1793,34 +2074,142 @@
           ([d]) =>
             !(d === 1 && selStop === last) && !(d === -1 && selStop === 0),
         );
-        set(
-          head +
-            `<div class="stop">🚏 ${esc(stopName(r, selStop))}</div>` +
-            dirs
-              .map(([d, to]) => {
-                const list = all
-                  .filter((x) => x.dir === d)
-                  .sort((a, c) => a.t - c.t);
-                if (!list.length) return "";
-                const n = list[0],
-                  f = loadOf(n.b),
-                  then = list[1] ? ` · then ${fmtMin(list[1].t)} min` : "";
-                return `<div style="display:flex;flex-direction:column;gap:6px;padding-top:8px;border-top:1px solid var(--line)">
+        const s = r._stopAt[selStop];
+        const all = visible()
+          .filter((b) => b.route === r.id)
+          .map((b) => ({ b, ...arrival(b, r, s) }));
+        if (!all.length)
+          return (
+            back +
+            routeHead(r) +
+            `<div class="empty">No buses on route ${esc(r.name)} right now.</div>`
+          );
+        return (
+          back +
+          routeHead(r) +
+          `<div class="stop">🚏 ${esc(stopName(r, selStop))}</div>` +
+          dirs
+            .map(([d, to]) => {
+              const list = all
+                .filter((x) => sameDir(r, selStop, d, x.dir))
+                .sort((a, c) => a.t - c.t);
+              if (!list.length) return "";
+              const n = list[0],
+                then = list[1] ? ` · then ${fmtMin(list[1].t)} min` : "";
+              return `<div style="display:flex;flex-direction:column;gap:6px;padding-top:8px;border-top:1px solid var(--line)">
       <div class="small muted">Towards <b style="color:var(--ink)">${esc(to)}</b></div>
       <div class="big"><b>${fmtMin(n.t)}</b><span>min · bus ${esc(n.b.bus_id)}${then}</span></div>
-      <div class="load"><i style="width:${Math.round(f * 100)}%;background:${loadColor(f)}"></i></div>
-      <div class="small"><span class="${loadClass(f)}"><b>${loadText(f)}</b></span> <span class="muted">· ${n.b.passengers}/${n.b.cap} passengers</span></div>
+      ${loadRow(n.b)}
       ${window.alertBtn ? alertBtn(r, selStop, d) : ""}
     </div>`;
-              })
-              .join(""),
+            })
+            .join("")
         );
       }
+
+      // trip search: best direct bus from me to a stop
+      const WALK = 1.2; // m/s
+      function planNow() {
+        const dest = hubs[plan.to];
+        if (!dest) return null;
+        let best = null;
+        dest.items.forEach(({ r, i: j }) =>
+          r._stops.forEach((st, i) => {
+            if (r._hub[i] === dest.id) return;
+            const walk = dist(plan.pos, hubs[r._hub[i]].pos);
+            if (walk > 1500) return; // too far to walk
+            const d = r._stopAt[j] > r._stopAt[i] ? 1 : -1,
+              walkT = walk / WALK,
+              x = nextBus(r, i, d, walkT);
+            if (!x) return;
+            const ride = Math.abs(r._stopAt[j] - r._stopAt[i]) / r._speed,
+              total = x.t + ride;
+            if (!best || total < best.total)
+              best = {
+                r,
+                i,
+                j,
+                d,
+                walk,
+                walkT,
+                x,
+                ride,
+                total,
+                from: r._hub[i],
+                to: dest.id,
+              };
+          }),
+        );
+        return best;
+      }
+      function planCard() {
+        const dest = hubs[plan.to],
+          p = planNow(),
+          from = plan.demo ? " (from the city centre)" : "";
+        if (!dest) return `<div class="empty">Stop not found.</div>`;
+        if (dist(plan.pos, dest.pos) < 300)
+          return `<div class="stop">🧭 ${esc(hubName(dest))}</div><div class="empty">You're already there 🙂</div>`;
+        if (!p)
+          return `<div class="stop">🧭 ${esc(hubName(dest))}</div><div class="empty">No direct bus to here from near you${from}. Try a stop closer to a route.</div>`;
+        const r = p.r,
+          to = stopName(r, p.d > 0 ? r._stops.length - 1 : 0);
+        return (
+          `<div class="stop">🧭 To ${esc(hubName(dest))}</div>
+      <div class="big"><b>${fmtMin(p.total)}</b><span>min total${from}</span></div>
+      <div class="list">
+        <div class="item"><span>🚶</span><span class="grow">Walk ${Math.round(p.walk)} m (${fmtMin(p.walkT)} min) to <b>${esc(hubName(hubs[p.from]))}</b></span></div>
+        <div class="item"><span class="dot" style="--c:${r.color}"></span><span class="grow">Take <b>route ${esc(r.name)}</b> towards ${esc(to)}<br><span class="small muted">bus ${esc(p.x.b.bus_id)} comes in ${fmtMin(p.x.t)} min</span></span></div>
+        <div class="item"><span>🏁</span><span class="grow">Ride ~${fmtMin(p.ride)} min, get off at <b>${esc(hubName(dest))}</b></span></div>
+      </div>` +
+          loadRow(p.x.b) +
+          `<button class="btn" data-go="stop:${r.id}:${p.i}">See all buses at ${esc(hubName(hubs[p.from]))}</button>`
+        );
+      }
+
+      function renderNext() {
+        const el = $("nextCard");
+        // only redraw when something changed (keeps buttons clickable)
+        const set = (html) => {
+          if (el._html !== html) el.innerHTML = el._html = html;
+        };
+        if (!routes.length)
+          return set(`<div class="empty">No routes yet.</div>`);
+        if (plan) return set(planCard());
+        const r = routeById(selRoute);
+        if (selBus) {
+          const b = visible().find((x) => x.bus_id === selBus);
+          if (b && r) return set(busCard(b, r));
+          selBus = null; // bus went offline
+        }
+        if (r && selStop != null) return set(stopCard(r));
+        if (r)
+          return set(
+            routeHead(r) +
+              `<div class="empty">Tap a stop on the route, or a bus, to see arrivals.</div>`,
+          );
+        if (selHub != null && hubs[selHub]) return set(hubCard(hubs[selHub]));
+        set(
+          `<div class="empty">Tap a <b>bus</b> to see its route, or a <b>stop</b> to see arrivals.<br>Or press <b>📍 Near me</b>.</div>`,
+        );
+      }
+      // buttons inside the card
+      $("nextCard").addEventListener("click", (e) => {
+        const el = e.target.closest("[data-go]");
+        if (!el) return;
+        const [k, id, i] = el.dataset.go.split(":");
+        if (k === "stop") pickStop(id, +i);
+        if (k === "hub") {
+          selRoute = null;
+          selStop = null;
+          refresh();
+        }
+      });
       function renderBuses() {
         const r = routeById(selRoute);
-        $("busesH").textContent = r ? `Buses on route ${r.name}` : "Buses";
+        $("busesH").parentElement.hidden = !r;
         $("busList").innerHTML = "";
         if (!r) return;
+        $("busesH").textContent = `Buses on route ${r.name}`;
         const first = esc(stopName(r, 0)),
           lastStop = esc(stopName(r, r._stops.length - 1));
         visible()
@@ -1830,19 +2219,20 @@
               row = document.createElement("button");
             row.className = "item";
             row.innerHTML = `<span class="dot" style="--c:${r.color}"></span><span class="grow"><b>${esc(b.bus_id)}</b> <span class="small muted">→ ${b.dir > 0 ? lastStop : first}</span></span><span class="pill ${loadClass(f)}">${b.passengers}/${b.cap}</span>`;
-            row.onclick = () => {
-              map.panTo([b.lat, b.lng]);
-              setPanel("min");
-            };
+            row.onclick = () => selectBus(b.bus_id);
             $("busList").append(row);
           });
       }
-      function selectRoute(id) {
-        if (selRoute !== id) {
-          selRoute = id;
-          selStop = null;
-          haptic();
-        }
+
+      // selection
+      function clearSel() {
+        selRoute = null;
+        selStop = null;
+        selBus = null;
+        selHub = null;
+        plan = null;
+      }
+      function refresh() {
         drawRoutes();
         drawBuses();
         renderChips();
@@ -1851,30 +2241,60 @@
         renderStats();
         if (window.renderCrowd) renderCrowd();
       }
+      const openPanel = () => panelState() === "min" && setPanel("mid");
+      function selectRoute(id) {
+        if (selRoute !== id || selBus || plan) {
+          clearSel();
+          selRoute = id;
+          haptic();
+        }
+        refresh();
+      }
+      function selectBus(id) {
+        const b = buses.find((x) => x.bus_id === id);
+        if (!b) return;
+        clearSel();
+        selRoute = b.route;
+        selBus = id;
+        haptic();
+        map.panTo([b.lat, b.lng]);
+        refresh();
+        openPanel();
+      }
+      function selectHub(id) {
+        clearSel();
+        selHub = id;
+        haptic();
+        // a passenger checking a stop = request for every route there
+        const seen = new Set();
+        hubs[id].items.forEach(({ r, i }) => {
+          if (seen.has(r.id)) return;
+          seen.add(r.id);
+          countRequest(r.id, i);
+        });
+        refresh();
+        openPanel();
+      }
       function pickStop(routeId, i) {
+        const r = routeById(routeId);
+        if (!r) return;
+        const h = r._hub[i];
+        if (selHub !== h) countRequest(routeId, i); // not counted yet
         selRoute = routeId;
         selStop = i;
+        selBus = null;
+        plan = null;
+        selHub = h;
         haptic();
-        countRequest(routeId);
-        drawRoutes();
-        drawBuses();
-        renderChips();
-        renderNext();
-        renderBuses();
-        if (panelState() === "min") setPanel("mid");
+        refresh();
+        openPanel();
       }
 
-      // near me
-      $("nearBtn").onclick = () => {
-        const go = (pos, demo) => {
-          let best = null;
-          routes.forEach((r) =>
-            r._stops.forEach((s, i) => {
-              const d = dist(pos, s);
-              if (!best || d < best.d) best = { r, i, d };
-            }),
-          );
-          if (!best) return;
+      // my location (silent = no demo spot, no popup)
+      function locate(cb, silent) {
+        const done = (pos, demo) => {
+          mePos = pos;
+          meDemo = demo;
           if (meMarker) map.removeLayer(meMarker);
           meMarker = L.marker(pos, {
             icon: L.divIcon({
@@ -1883,37 +2303,86 @@
               iconSize: [18, 18],
             }),
           }).addTo(map);
-          map.fitBounds(L.latLngBounds([pos, ll(best.r._stops[best.i])]), {
-            padding: [80, 80],
-            maxZoom: 16,
-          });
-          pickStop(best.r.id, best.i);
+          cb(pos, demo);
           if (demo)
             toast(
               "You're not in Fergana, so this uses a demo spot in the city center.",
             );
         };
-        const demo = () => go(FERGANA, true);
+        const demo = () => !silent && done(FERGANA, true);
         if (!navigator.geolocation) return demo();
         navigator.geolocation.getCurrentPosition(
           (p) => {
             const pos = [p.coords.latitude, p.coords.longitude];
-            dist(pos, FERGANA) > 25000 ? demo() : go(pos, false);
+            dist(pos, FERGANA) > 25000 ? demo() : done(pos, false);
           },
           () => demo(),
           { enableHighAccuracy: true, timeout: 8000 },
         );
-      };
+      }
+      function showNearest(pos) {
+        const n = nearestHub(pos);
+        if (!n) return;
+        map.fitBounds(L.latLngBounds([pos, n.h.pos]), {
+          padding: [80, 80],
+          maxZoom: 16,
+        });
+        selectHub(n.h.id);
+      }
+      $("nearBtn").onclick = () => locate(showNearest);
+      // already allowed location before -> show nearest stop on open
+      try {
+        navigator.permissions
+          .query({ name: "geolocation" })
+          .then((p) => p.state === "granted" && locate(showNearest, true))
+          .catch(() => {});
+      } catch (_) {}
+
+      // where are you going?
+      function findHub(q) {
+        q = norm(q);
+        if (!q) return null;
+        return (
+          hubs.find((h) => norm(h.name) === q) ||
+          hubs.find((h) => norm(h.name).includes(q))
+        );
+      }
+      function search() {
+        const h = findHub($("whereIn").value);
+        if (!h) return toast("No stop with that name.");
+        $("whereIn").blur();
+        const go = (pos, demo) => {
+          clearSel();
+          plan = { pos, demo, to: h.id };
+          const p = planNow();
+          if (p) selRoute = p.r.id;
+          refresh();
+          map.fitBounds(
+            L.latLngBounds([pos, h.pos].concat(p ? [hubs[p.from].pos] : [])),
+            {
+              padding: [60, 60],
+              maxZoom: 16,
+            },
+          );
+          openPanel();
+        };
+        mePos ? go(mePos, meDemo) : locate(go);
+      }
+      $("whereIn").addEventListener("change", search);
+      $("whereIn").addEventListener(
+        "keydown",
+        (e) => e.key === "Enter" && search(),
+      );
       function toast(msg) {
         if (inTelegram && tg.showAlert) tg.showAlert(msg);
         else alert(msg);
       }
 
       // hokimiyat
-      function countRequest(id) {
+      function countRequest(id, stop = selStop) {
         demand[id] = (demand[id] || 0) + 1;
         store.set("fb_demand", demand);
-        if (window.onStopRequest) window.onStopRequest(id, selStop); // save to database (live.js)
+        if (window.onStopRequest) window.onStopRequest(id, stop); // save to database (live.js)
         renderStats();
       }
       function renderStats() {
@@ -2140,6 +2609,80 @@
           `Snapped ${ok} of ${todo.length} routes.` +
           (ok < todo.length ? " Try again for the rest." : "");
       };
+      // way back for every route: road server, stops in reverse
+      // a leg much longer than the way there = u-turn detour -> use same road
+      async function makeBack(r) {
+        prep(r);
+        const P = r.path,
+          S = r._stops,
+          idx = [];
+        let from = 0;
+        S.forEach((s) => {
+          let best = from,
+            bd = Infinity;
+          for (let i = from; i < P.length; i++) {
+            const d = dist(s, P[i]);
+            if (d < bd) {
+              bd = d;
+              best = i;
+            }
+          }
+          idx.push((from = best));
+        });
+        const coords = [...S]
+          .reverse()
+          .map((s) => `${s[1]},${s[0]}`)
+          .join(";");
+        const res = await fetch(
+          `https://router.project-osrm.org/route/v1/driving/${coords}?overview=false&steps=true&geometries=geojson`,
+        );
+        const j = await res.json();
+        if (!j.routes || !j.routes[0]) throw new Error(j.code || "no route");
+        const out = [];
+        let kept = 0;
+        j.routes[0].legs.forEach((leg, q) => {
+          const a = S.length - 1 - q; // leg goes stop a -> stop a-1
+          const fwd = P.slice(idx[a - 1], idx[a] + 1).reverse();
+          let len = 0;
+          for (let i = 1; i < fwd.length; i++) len += dist(fwd[i - 1], fwd[i]);
+          let pts;
+          if (leg.distance > 1.8 * len + 300) pts = fwd;
+          else {
+            kept++;
+            pts = [];
+            leg.steps.forEach((st) =>
+              st.geometry.coordinates.forEach(([lng, lat]) =>
+                pts.push([lat, lng]),
+              ),
+            );
+          }
+          pts.forEach((p) => out.push([+p[0].toFixed(6), +p[1].toFixed(6)]));
+        });
+        if (out.length < 2) throw new Error("empty");
+        r.back = out;
+        return { kept, legs: j.routes[0].legs.length };
+      }
+      $("backBtn").onclick = async () => {
+        const todo = routes.filter((r) => r.path && r.path.length > 1);
+        let ok = 0;
+        for (const r of todo) {
+          $("edStatus").textContent = `Making return road for route ${r.name}…`;
+          try {
+            const x = await makeBack(r);
+            ok++;
+            console.log(
+              `route ${r.name}: ${x.kept}/${x.legs} legs use their own road back`,
+            );
+          } catch (_) {}
+          await new Promise((w) => setTimeout(w, 1100)); // road server limit
+        }
+        saveRoutes();
+        $("edStatus").textContent =
+          `Return roads made for ${ok} of ${todo.length} routes.` +
+          (ok < todo.length
+            ? " Press again for the rest."
+            : " Export JSON to keep them.");
+      };
       $("edSave").onclick = () => {
         const name = $("edName").value.trim();
         if (!name)
@@ -2191,7 +2734,7 @@
       }
       function saveRoutes() {
         store.set("fb_routes", routes.map(clean));
-        if (!routeById(selRoute)) selRoute = routes[0] && routes[0].id;
+        if (selRoute && !routeById(selRoute)) selRoute = null;
         selStop = null;
         makeBuses();
         tick(0);
@@ -2315,7 +2858,7 @@
           const data = JSON.parse(text);
           if (Array.isArray(data) && data.length) {
             routes = data;
-            selRoute = routes[0].id;
+            clearSel();
             store.set("fb_file_hash", h);
             saveRoutes();
           }
