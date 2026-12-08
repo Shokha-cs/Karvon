@@ -5,9 +5,9 @@ let chatBusy = false;
 
 const SUGGESTIONS = [
   "Hozir 1-yo'nalish to'lami?",
-  "Which bus is closest to me?",
+  "Eng yaqin avtobus qaysi?",
   "Когда придёт автобус №2?",
-  "When is route 3 least crowded?",
+  "3-yo'nalish qachon bo'shroq bo'ladi?",
 ];
 
 function addMsg(cls, text) {
@@ -22,13 +22,19 @@ function addMsg(cls, text) {
 function openChat() {
   $("chat").hidden = false;
   if (!$("chatLog").children.length)
-    addMsg("ai", "Salom! 👋 Ask me anything about Fergana buses: which route to take, when the bus comes, how full it is.");
+    addMsg(
+      "ai",
+      "Salom! 👋 Farg'ona avtobuslari haqida so'rang: qaysi yo'nalishga chiqish, avtobus qachon kelishi, qanchalik to'laligi.",
+    );
   setTimeout(() => $("chatInput").focus(), 50);
 }
-$("aiBtn").onclick = () => ($("chat").hidden ? openChat() : ($("chat").hidden = true));
+$("aiBtn").onclick = () =>
+  $("chat").hidden ? openChat() : ($("chat").hidden = true);
 $("chatClose").onclick = () => ($("chat").hidden = true);
 
-$("chatSug").innerHTML = SUGGESTIONS.map((q) => `<button type="button">${esc(q)}</button>`).join("");
+$("chatSug").innerHTML = SUGGESTIONS.map(
+  (q) => `<button type="button">${esc(q)}</button>`,
+).join("");
 $("chatSug").onclick = (e) => {
   const b = e.target.closest("button");
   if (b) ask(b.textContent);
@@ -45,7 +51,11 @@ function routesForAI() {
     title: r.title || "",
     buses: r.buses,
     interval: r.interval,
-    stops: r._stops.map((s, i) => [stopName(r, i), +s[0].toFixed(5), +s[1].toFixed(5)]),
+    stops: r._stops.map((s, i) => [
+      stopName(r, i),
+      +s[0].toFixed(5),
+      +s[1].toFixed(5),
+    ]),
   }));
 }
 
@@ -54,11 +64,13 @@ async function ask(q) {
   if (!q || chatBusy) return;
   $("chatInput").value = "";
   addMsg("user", q);
-  if (!sb) return addMsg("ai err", "Demo mode: the AI works after login (Supabase not set up in config.js).");
-  if (!me) return addMsg("ai err", "Please log in first to use the AI.");
+  if (!sb)
+    return addMsg("ai err", "Demo rejim: AI tizimga kirgandan keyin ishlaydi.");
+  if (!me)
+    return addMsg("ai err", "AIdan foydalanish uchun avval tizimga kiring.");
 
   chatBusy = true;
-  const typing = addMsg("ai typing", "Thinking…");
+  const typing = addMsg("ai typing", "O'ylayapman…");
   const loc = meMarker ? meMarker.getLatLng() : null;
   const { data, error } = await sb.functions.invoke(AI_FN, {
     body: {
@@ -73,10 +85,14 @@ async function ask(q) {
 
   let answer = data && data.answer;
   if (!answer) {
-    let msg = (data && data.error) || (error && error.message) || "unknown error";
+    let msg =
+      (data && data.error) || (error && error.message) || "noma'lum xato";
     // non-2xx: the real message is in the response body
     if (error && error.context && error.context.json)
-      msg = await error.context.json().then((j) => j.error || msg).catch(() => msg);
+      msg = await error.context
+        .json()
+        .then((j) => j.error || msg)
+        .catch(() => msg);
     return addMsg("ai err", "⚠️ " + msg);
   }
   addMsg("ai", answer);
